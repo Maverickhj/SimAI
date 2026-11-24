@@ -1,0 +1,21 @@
+# Keep indexes and logs off the NAS. Key by checkout path so mounts do not
+# share indexes containing absolute filenames.
+cache_dir = "${env:HOME}/.cache/clice${workspace}"
+
+[workers]
+foreground = 1
+background = 2
+max = 3
+
+# In each environment, configure (do not build) against the mounted sources:
+#   db="$HOME/.cache/clice$PWD/commands"
+#   cmake -S astra-sim-alibabacloud/build/simai_analytical -B "$db/analytical" -DUSE_ANALYTICAL=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+#   cmake -S SimCCL/src -B "$db/simccl" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+# CMake supplies the versioned SimCCL/mock header alias used by ASTRA-Sim.
+# For an ns-3 checkout configured in place, add its
+# ns-3-alibabacloud/simulation/cmake-cache directory to the list below.
+[[rules]]
+compile_commands = [
+    "${env:HOME}/.cache/clice${workspace}/commands/analytical",
+    "${env:HOME}/.cache/clice${workspace}/commands/simccl",
+]
