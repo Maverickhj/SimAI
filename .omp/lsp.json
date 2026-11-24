@@ -1,0 +1,20 @@
+{
+  "servers": {
+    "basedpyright": {
+      "command": "bash",
+      "args": [".omp/start-lsp.sh", "basedpyright"],
+      "rootMarkers": [".omp"]
+    },
+    "clice": {
+      "command": "bash",
+      "args": [".omp/start-lsp.sh", "clice"],
+      "initOptions": {"cache_dir": "${env:HOME}/.cache/clice-omp${workspace}"},
+      "fileTypes": [".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh"],
+      "rootMarkers": [".omp"]
+    },
+    "clangd": {"disabled": true},
+    "pyright": {"disabled": true},
+    "pylsp": {"disabled": true},
+    "ty": {"disabled": true}
+  }
+}

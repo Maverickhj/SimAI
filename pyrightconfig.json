@@ -1,0 +1,9 @@
+{
+  "typeCheckingMode": "basic",
+  "executionEnvironments": [
+    { "root": "aicb" },
+    { "root": "vidur-alibabacloud" },
+    { "root": "ns-3-alibabacloud/simulation" },
+    { "root": "." }
+  ]
+}
