@@ -1,0 +1,9 @@
+{
+  "workspaceFolder": "/opt/train_sim/SimAI",
+  "remoteUser": "root",
+  "extensions": ["ms-vscode.cpptools", "ms-python.python"],
+  "settings": {
+    "python.defaultInterpreterPath": "/opt/venv/bin/python",
+    "C_Cpp.default.compilerPath": "/usr/bin/g++"
+  }
+}
