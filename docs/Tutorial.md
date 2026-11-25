@@ -258,7 +258,7 @@ $ AS_SEND_LAT=3 AS_NVLS_ENABLE=1 ./bin/SimAI_simulator -t 16 -w ./example/microA
 | `AS_LOG_LEVEL`            | Log level                        | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `UNKNOWN`; default is `INFO` |
 | `AS_PXN_ENABLE`           | Enable PXN                       | `0/1`; default is `false`                 |
 | `AS_NVLS_ENABLE`          | Enable NVLS                      | `0/1`; default is `false`                 |
-| `AS_SEND_LAT`             | Set packet sending latency       | Default is `6`, unit is `us`              |
+| `AS_SEND_LAT` | Override per-flow launch delay in ns | Unset: use algorithm/protocol/link table; fallback 6000 ns |
 | `AS_NVLSTREE_ENABLE`      | Enable NVLSTREE                  | Default is `false`                        |
 
 | Parameter                  | Description                              | Default Value                                                      |

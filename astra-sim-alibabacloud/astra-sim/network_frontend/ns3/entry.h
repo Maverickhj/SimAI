@@ -175,7 +175,6 @@ void SendFlow(int src, int dst, uint64_t maxPacketCount,
       exit(-1);
     }
   }
-  send_lat *= 1000; // ns → ps (ns3 Time unit)
   flow_input.idx++;
   if(real_PacketCount == 0) real_PacketCount = 1;
     MockNcclLog* NcclLog = MockNcclLog::getInstance();
@@ -192,7 +191,15 @@ void SendFlow(int src, int dst, uint64_t maxPacketCount,
     MtpInterface::explicitCriticalSection cs;
     #endif
     ApplicationContainer appCon = clientHelper.Install(n.Get(src));
-    appCon.Start(Time(send_lat));
+    // QP completion records contain the actual RDMA start timestamp and this
+    // same address/port tuple; opt in to correlate the two clock boundaries.
+    static const bool trace_schedule = std::getenv("AS_TRACE_FLOW_SCHEDULE") != nullptr;
+    if (trace_schedule) {
+      fprintf(stderr, "flow_schedule id=%d sip=%08x dip=%08x sport=%u dport=%d ns=%lld\n",
+              flow_id, serverAddress[src].Get(), serverAddress[dst].Get(), port,
+              dport, static_cast<long long>(Simulator::Now().GetNanoSeconds()));
+    }
+    appCon.Start(NanoSeconds(send_lat));
     waiting_to_sent_callback[std::make_pair(request->flowTag.current_flow_id,std::make_pair(src,dst))]++;
     waiting_to_notify_receiver[std::make_pair(request->flowTag.current_flow_id,std::make_pair(src,dst))]++;
     #ifdef NS3_MTP

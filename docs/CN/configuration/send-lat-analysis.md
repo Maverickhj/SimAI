@@ -66,8 +66,7 @@ NcclFlowModel::insert_packets()
       → 判断 same_node → 选择 nvlink 或 net 表
       → table[algo][proto] → send_lat (ns)
       → AS_SEND_LAT 覆盖检查（最高优先级）
-      → send_lat *= 1000 → 将 ns 转换为 ps（ns3 Time 单位）
-      → appCon.Start(Time(send_lat))
+      → appCon.Start(NanoSeconds(send_lat))
 ```
 
 ---
@@ -84,7 +83,7 @@ const char* send_lat_env = std::getenv("AS_SEND_LAT");
 if (send_lat_env) {
     send_lat = std::stoi(send_lat_env);  // 覆盖表查询
 }
-send_lat *= 1000; // ns → ps
+appCon.Start(NanoSeconds(send_lat));
 ```
 
 ### 作用域

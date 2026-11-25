@@ -2,6 +2,10 @@
 
 All notable changes to SimAI are documented in this file.
 
+## Unreleased
+
+- Fixed the ns-3 frontend interpreting protocol and `AS_SEND_LAT` delays as 1000 times their nanosecond values.
+
 ## [1.7] - 2026-08-14
 
 - [SimCCL](https://github.com/aliyun/SimCCL) v2.30 mock: NCCL-style collective flow decomposition with Ring, PAT, and NVLS algorithm support.

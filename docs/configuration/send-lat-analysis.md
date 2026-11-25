@@ -66,8 +66,7 @@ NcclFlowModel::insert_packets()
       → Determine same_node → select nvlink or net table
       → table[algo][proto] → send_lat (ns)
       → AS_SEND_LAT override check (highest priority)
-      → send_lat *= 1000 → convert ns to ps (ns3 Time unit)
-      → appCon.Start(Time(send_lat))
+      → appCon.Start(NanoSeconds(send_lat))
 ```
 
 ---
@@ -84,7 +83,7 @@ const char* send_lat_env = std::getenv("AS_SEND_LAT");
 if (send_lat_env) {
     send_lat = std::stoi(send_lat_env);  // overrides table lookup
 }
-send_lat *= 1000; // ns → ps
+appCon.Start(NanoSeconds(send_lat));
 ```
 
 ### Scope

@@ -260,7 +260,7 @@ $ AS_SEND_LAT=3 AS_NVLS_ENABLE=1 ./bin/SimAI_simulator -t 16 -w ./example/microA
 | `AS_LOG_LEVEL` | 日志级别 | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `UNKNOWN`；默认为 `INFO` |
 | `AS_PXN_ENABLE` | 启用 PXN | `0/1`；默认为 `false` |
 | `AS_NVLS_ENABLE` | 启用 NVLS | `0/1`；默认为 `false` |
-| `AS_SEND_LAT` | 设置数据包发送延迟 | 默认为 `6`，单位为 `us` |
+| `AS_SEND_LAT` | 覆盖每条 flow 的启动延迟（ns） | 未设置时按算法、协议和链路查表，缺省回退为 6000 ns |
 | `AS_NVLSTREE_ENABLE` | 启用 NVLSTREE | 默认为 `false` |
 
 | 参数 | 描述 | 默认值 |
