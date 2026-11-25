@@ -1,6 +1,52 @@
 # Qwen3.5 Dense：从图像 patch 到下一个 token 的算子拆解
 
-本文回答的是：**给 SimAI 构造一次 Qwen3.5 前向 workload，哪些模块执行多少次，每次处理多大的张量？** 以官方 `Qwen/Qwen3.5-9B` **完整多模态 checkpoint** 为例。除表 1 外，以下数字均指 9B；形状是单模型的逻辑形状，尚未按 TP 切分。列出的是数学算子，不是一次运行的 CUDA kernel trace。
+本文沿两条线读同一个 **Qwen3.5-9B Dense 全参数图文 SFT**：先从实际 launcher 追到 Megatron-Core 的模块和反向调度，再在第 1–7 节把这些模块拆成单模型的逻辑算子。前者解释训练时调用谁，后者解释算什么；二者都不是实测 kernel trace。源码基线：Megatron-Bridge `c031e61d`，其锁定的 Megatron-LM `74f26597`。
+
+## 源码导读 A：SFT demo 到底选了什么？
+
+入口是 [`examples/models/qwen/qwen35_vl/slurm_sft.sh` 的 9B 分支](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/examples/models/qwen/qwen35_vl/slurm_sft.sh)，不是 `examples/megatron_mimo/` 的另一套 launcher。它传给训练程序的关键参数可约简为：
+
+```bash
+python scripts/training/run_recipe.py \
+  --recipe qwen35_vl_9b_sft_config --step_func qwen3_vl_step \
+  checkpoint.pretrained_checkpoint="$WORKSPACE/models/Qwen/Qwen3.5-9B" \
+  dataset.source.dataset_name=cord_v2 model.seq_length=4096 dataset.seq_length=4096 \
+  train.train_iters=500 train.global_batch_size=32 train.micro_batch_size=4
+```
+
+这是对分布式 launcher 内部命令的摘录，不是单进程启动命令。`recipes/qwen_vl/qwen35_vl.py` 将这个短名导入为 [H100 的 `qwen35_vl_9b_sft_4gpu_h100_bf16_config`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/recipes/qwen_vl/h100/qwen35_vl.py#L769-L869)。有三层配置不能混：
+
+- **HF 配置决定模型结构**。recipe 调用 `AutoBridge.from_hf_pretrained("Qwen/Qwen3.5-9B").get_model_config()`；此时得到配置，不是在做模型前向。训练初始权重则由 `checkpoint.pretrained_checkpoint` 指定，不能用“能读取 HF config”证明已加载训练权重。
+- **recipe 决定训练哪些分支**。语言、ViT 和视觉投影的 `freeze_*` 全为 `False`；`mtp_num_layers=1`、`mtp_loss_scaling_factor=0.1`。所以本 demo **不是**“32 块主干 + 普通 LM loss”就结束。默认 BF16 mixed、TP=4、PP=CP=1、SP 关闭，无 activation recompute，attention backend 为 `auto`。TE 是实现选择，不是某个具体 FlashAttention kernel 已执行的证据。
+- **launcher 最后覆盖运行参数**。例如 recipe 的 `train_iters=300000` 被脚本改为 500。若实际 world size=4，则 DP=1，每个优化器 step 有 `32/(4×1)=8` 个 microbatch；若实际分配 8 卡且仍 TP=4，则 DP=2，对应 4 个 microbatch。不能从 recipe 函数名反推作业的实际 DP。
+
+旧 `feature/minimind-support` 分支的 `docs/debug/qwen35-vl-800m-sft-smoke.md` 描述的是 **0.8B** 的 `qwen35_vl_800m_sft_smoke_config`：默认 mock 图文、TP=PP=1、GBS=MBS=1、序列长 256、两步。它适合定位 dataset → forward/backward → optimizer 是否贯通；它不是当前 9B CORD-v2 launcher，也不能验证 9B 的 TP 通信或耗时。
+
+## 源码导读 B：Bridge 怎样把 HF 的“层”变成可构造的 Core 模块？
+
+1. **注册**。[`Qwen35VLBridge`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/models/qwen_vl/qwen35_vl_bridge.py#L312-L397) 把 HF dense conditional-generation 类型、`model_type="qwen3_5"` 注册到目标 `Qwen35VLHybridModel`。`hf_config_to_model_config_kwargs()` 先以 `hf_config.text_config` 调用 **文本** `Qwen35Bridge`，再叠加 VL 字段，包括 `vision_config`、视觉 token ID、mRoPE 和 VL stack spec。9B 的 `tie_word_embeddings=False` 要从顶层取；错从 text config 取会改变词表头的权重共享。
+2. **排层**。[`configure_qwen35_hybrid()`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/models/qwen/modeling_qwen35/hybrid.py) 把 32 个 HF block 编成 64 个 hybrid position，设置 `num_layers=len(pattern)`、`linear_attention_freq` 和 `mtp_hybrid_override_pattern="*-"`。注意 `hybrid_layer_pattern` 给的是**顺序**；`hybrid_stack_spec` 给的是**每种符号如何造对象**，两者缺一不可。
+3. **映射参数而非执行算子**。`Qwen35VLBridge.mapping_registry()` 合并 dense LM、MTP、vision 三组映射。`qwen35_hybrid_mappings()` 把 HF 第 `i` 块的 mixer 映到 `language_model.decoder.layers.2i`，其 MLP 映到 `2i+1`（这里 `2i` 表示索引的算术值）。例如 **HF `layers.3` 是第一个全注意力块**：Q/K/V 指向 Core position 6 的融合 QKV；gate/up 指向 position 7 的 `mlp.linear_fc1`，down 指向 `linear_fc2`。因此在 Core position 6 下找不到该 HF 块的 FFN 是正常的。这个 registry 用于权重转换，不在每次 forward 时重排 checkpoint。
+4. **造当前 rank 的 model**。`Qwen35VLModelConfig.builder` 指向 [`Qwen35VLModelBuilder.build_model()`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/models/qwen_vl/qwen35_vl_builder.py)。builder 检查视觉配置、拒绝普通 `transformer_layer_spec` 覆盖，准备 pipeline pattern，然后将 **TransformerConfig + hybrid stack spec + pattern + process groups + pre/post-process 标志** 传给 `Qwen35VLHybridModel`。在该 demo 的 PP=1 下，同一 pipeline stage 同时拥有输入和输出；这不意味着 TP rank 各有完整不分片的语言权重。
+5. **外壳与主干分别继承**。[`Qwen35VLHybridModel`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/models/qwen_vl/modeling_qwen35/hybrid_model.py) 继承 Bridge 的 `Qwen3VLModel`，把 `language_model_class` 改为 `Qwen35VLHybridLanguageModel`。后者才继承 Core 的 `HybridModel`：把 spec、pattern 交给 `super().__init__`，再装入 VL 多轴 rotary。VL spec 从 text spec 派生，把全注意力层替换为 `Qwen35VLHybridAttentionLayer`、其 self-attention 替换为 `Qwen3VLSelfAttention`。因此“使用 `qwen3_vl_step`”表示共享 batch 契约，**不表示用 Qwen3 文本主干训练 Qwen3.5**。
+
+## 源码导读 C：一个图文 microbatch 的真实调用边界
+
+**训练循环 → 数据适配。** `scripts/training/run_recipe.py` 的 `load_forward_step()` 把 `qwen3_vl_step` 解析为可调用对象并传给 `run_config()`。Bridge `training/train.py` 选取 Core `get_forward_backward_func()`；此处 PP=1、无 VPP，对应 `pipeline_parallel/schedules.py::forward_backward_no_pipelining`。是 **schedule 针对 microbatch 调用 step**，不是 recipe 手写循环遍历 32 层。
+
+**step → 多模态外壳。** [`qwen3_vl_step.forward_step → _forward_step_common`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/models/qwen_vl/qwen3_vl_step.py) 取 batch，将 `visual_inputs` 归一为模型参数，处理 tokens、位置、labels、loss mask，以及适用时的 packed sequence 参数，普通训练路径调用 `model(**forward_args)`。这里的 model 可被分布式/精度 wrapper 包装。step 返回 **输出张量和 loss 回调**，不是在此直接 `optimizer.step()`。
+
+**像素 → 共享残差流。** 在 [Bridge 的 `Qwen3VLModel.forward`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/model.py#L744-L836) 中，非空视觉输入走 `self.vision_model(hidden_states=vision_data, grid_thw=vision_grid_thw)`。`vision_model.py::Qwen3VLVisionModel.forward` 实际调用 `patch_embed → decoder → merger`。再做 `self.language_model.embedding(...)`，调整布局，在 `combined_embeddings[vision_mask] = vision_embeds` 处替换占位位置，再转回 sequence-first；对应的是**索引写入**，不是 decoder cross-attention。最后调用 `self.language_model(decoder_input=combined_embeddings, position_ids=..., labels=..., loss_mask=..., packed_seq_params=...)`。检查输入时应对齐 **merger 输出行数与 mask 真值数**，而不是对齐原始像素 patch 数。
+
+**共享残差流 → Core 各层。** `Qwen35VLHybridLanguageModel.forward → HybridModel.forward → self.decoder(...)`。这个 decoder 是 [`HybridStack`](https://github.com/NVIDIA/Megatron-LM/blob/74f26597/megatron/core/models/hybrid/hybrid_block.py)：构造时按 position 选择 spec 并 `build_module`，forward 时只遍历本 stage 的实例。以 9B 开头四个 HF 块为例，Core 执行 `G,MLP,G,MLP,G,MLP,Attention,MLP`。在 [Core 的 `hybrid_stack_spec`](https://github.com/NVIDIA/Megatron-LM/blob/74f26597/megatron/core/models/hybrid/hybrid_layer_specs.py) 中，三个位置类型对应三条不同的热路径：
+
+- **G：`TransformerLayer.self_attention → GatedDeltaNet`**。[`gdn.py`](https://github.com/NVIDIA/Megatron-LM/blob/74f26597/megatron/core/ssm/gated_delta_net/gdn.py) 的 `forward_pre_attn_and_core_attn()` 先做一次 `self.in_proj(hidden_states)` 得 `qkvzba`，逻辑拆成 query/key/value/z/beta/alpha，并非对照 HF 写六次 GEMM。spec 给的输入模块是 `TELayerNormColumnParallelLinear`；后续 causal conv、Q/K L2 norm、chunk delta rule、gated norm、`TERowParallelLinear` 输出、残差。recipe 的 `_enable_gdn_conv_fusion` 在配置字段存在时开启 **pre-delta** 融合，不是把整个 GDN 融成一个 kernel；SFT 主路径也不是逐 token decode 的 `causal_conv1d_update`。
+- **`*`：`Qwen35VLHybridAttentionLayer → Qwen3VLSelfAttention`**。继承的 spec 绑定 `TELayerNormColumnParallelLinear`（QKV）、`TEDotProductAttention`、`TERowParallelLinear`（输出），Bridge 再挂上 per-head Q/K norm 和多轴位置处理。以 HF 第 4 块为例，输出门与 Q 同投影、K/V 按 GQA 头数配置，attention 输出乘门后才走行并行输出投影。mask 是 causal；ViT 的非因果 attention 不是这个模块。
+- **`-`：`MLPLayer → MLP`**。Core 用 `linear_fc1=TELayerNormColumnParallelLinear` 和 `linear_fc2=TERowParallelLinear`。一次 FC1 同时产生 gate/up 的本地分片，SwiGLU 后 FC2 投回残差宽度，再做残差加。用 HF 的三个逻辑矩阵解释权重是对的；若据此登记三次独立 TP collective 就错了。普通 TP、SP 关闭时，应重点核对 **行并行输出的归约**，而非假定每个 Linear 后都有归约。
+
+**loss → backward → 参数更新。** 在 [`HybridModel`](https://github.com/NVIDIA/Megatron-LM/blob/74f26597/megatron/core/models/hybrid/hybrid_model.py) 的输出 stage，除主干 decoder、输出投影和有 labels 时的 token-level language-model loss 外，此 recipe 还启用 `self.mtp(...)` 的辅助预测路径（权重 0.1），不能把它算入前述 64 个主干位置，也不能漏掉它的梯度。step 的 masked next-token loss 回调以 loss mask 选择监督位置；视觉 token 可以不直接贡献目标 loss，但其 embedding 影响后续受监督 token，且 ViT 未冻结，因此视觉塔仍在反向图上。Core schedule 驱动反传/梯度累积；Bridge [`training/train.py`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c031e61d/src/megatron/bridge/training/train.py#L992-L1016) 在 `forward_backward_func(...)` 返回后才调用 `optimizer.step()`。
+
+**在 profiler 中如何证伪这条链？** 先固定一个含图 microbatch，记录 `grid_thw`、占位数和有效监督 token 数；再检查 `vision_model`、`language_model.decoder.layers.{0,1,6,7}`、`language_model.mtp` 的模块调用与输入输出布局。四个 decoder 位置应依次代表首个 GDN、首个 FFN、首个全注意力、其 FFN。把它们的模块区间与 TE/通信 kernel 对时，而不要从 kernel 名反推 HF 层号。最后分别核对主干、MTP、视觉反向和 optimizer 的时间。这里给出的是固定源码的调用关系及观测方法，未把旧版 0.8B 的 smoke 或其他硬件的 benchmark 当作 9B 实测。
 
 ## 1. Dense 指 FFN，不代表每层都是全注意力
 
