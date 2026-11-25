@@ -1,123 +1,71 @@
-# Qwen3.5-9B SFT → SimAI 标定方案（TP4 / 4 GPU / packed 1K–8K）
+# Qwen3.5-9B SFT → SimAI 标定方案：在四卡上回放一个真实训练步
 
-目标：把 Megatron-Bridge 上**实测**的 Qwen3.5-9B SFT 单步（TP=4，DP=PP=1，packed 序列 1K/4K/8K，GSM8K 与 Geometry3K）拆成算子时间与通信量，生成 SimAI workload，分别交给 **Analytical** 和 **ns-3 事件驱动** 两个后端，并用实测单步做闭环校验。本文是方案，不含尚未跑出的数字；已核对的 SimAI 行为标注为“已核对”。
+**要验证的不是“能否生成 CSV”，而是：同一个 pack 的同一串计算和 collective，在 Analytical、ns-3 与真机之间能对上多少时间。** 先验证两个后端的时钟与单笔通信，再做 GSM8K、Geometry3K 各一个 1K 金丝雀，通过后才扩到 4K/8K。实现顺序见 NAS 工作区根目录 `SIMAI_MEGATRON_BRIDGE_标定_执行计划.md`。本文中的已有证据来自 [512-token CORD-v2 实测](Qwen3.5-9B-SFT-profiler实测.md)和模拟器探针；它们不是六个 packed case 的结果。
 
-## 1. 为什么不能直接复用 AICB 的 Megatron generator
+## 1. 固定实验对象
 
-AICB 的 `SimAI_training_workload_generator.py` 用 `MockedMegatron` 建模，按 `attention/mlp` 等**少数几类**取平均，且不识别 Qwen3.5 的三类热路径（Gated DeltaNet、全注意力、dense FFN）、视觉塔与 MTP。实测已确认单步包含 **24 个 GDN mixer、8 个全注意力、32 个 FFN**（另有 1 层 MTP；Geometry3K 还多 27 个 ViT 块）。用它的 `--comp_filepath` 只能得到粗粒度平均值，无法回答“GDN 与全注意力各占多少、TP 归约在哪些层后发生”。
+四张同机 L20Y，BF16，`TP=4, PP=DP=CP=1`，SP、重计算关闭，保留 ViT 和 1 层 MTP。每个 optimizer step 消费一个物理 `[1,S]` pack：`MBS=GBS=GA=1`，`S ∈ {1024,4096,8192}`。两种数据使用同一模型；GSM8K 无图，Geometry3K 每道题一张图。比较的对象是冻结输入上的模型 F/B（前向和反向），另列完整 optimizer step 和两者的差。
 
-因此本方案**不改 aicb 子模块**，而是在 SimAI 仓库新增一个生成器，输出与 AICB 兼容的 workload 文本格式。已核对的解析契约：首行为 `HYBRID_TRANSFORMER_FWD_IN_BCKWD` 加 `model_parallel_NPU_group/pp/vpp/ga/all_gpus/checkpoints` 字段；第二行为层数；每层 12 列 `name, depen, fwd_compute, fwd_comm, fwd_size, ig_compute, ig_comm, ig_size, wg_compute, wg_comm, wg_size, wg_update`。时间列单位是 **µs**，尺寸列是 **bytes**。
+- 按真实处理后长度降序、同长按原行号升序做 first-fit decreasing；选真实 token 和最大的箱，同分取最先创建的。manifest 固定原始行号、题序、每段长度 `Lᵢ`、逻辑和物理边界、监督 token 数、图像顺序和 `grid_thw`。基线与 profiler 使用同一 pack、权重、配置和数据搬运策略。
+- **同 S 不等于同工作量。** 按既有训练集长度表复算，8K 的 GSM8K 选中 17 题；Geometry3K 选中 18 图、7453 个视觉 token。约 31 图是 Geometry3K 8K **所有箱的均值**。报告 `ΣLᵢ²`、视觉网格及 patch 数，结果只对该 manifest 有效。若处理后长度不同，重新装箱并生成新 manifest。
+- 现有 `PP=1` 的 Analytical 探针把同一 workload 从 `ga: 1` 改为 `ga: 4`，总计算仍是 1000 µs。`ga` 不是重复回放开关。未来测多 microbatch 或 TP×PP，须固定一组 pack，另建 F/B、流水通信与每 step 一次的更新调度，并重新采集。
 
-## 2. 数据流
+## 2. 先验证两只时钟，再测网络
 
-```mermaid
-flowchart LR
-  A[Megatron-Bridge 4-rank SFT<br/>TP4 · m 个 pack] --> B[逐层 record_function<br/>+ backward_dw 计时]
-  B --> C[measure.csv<br/>每层 fwd / ig / wg µs<br/>+ NCCL 实测 µs]
-  B --> D[trace 里每层 collective<br/>shape → 逻辑字节数]
-  C --> E[qwen35_workload.py<br/>64 个 position + ViT + MTP]
-  D --> E
-  E --> F[workload_*.txt]
-  F --> G[SimAI_analytical<br/>-g 4 -g_p_s 4]
-  F --> H[SimAI_simulator + ns-3<br/>4g 单机拓扑]
-  C --> I[实测单步基线]
-  G --> J[计算/通信/端到端对照]
-  H --> J
-  I --> J
-```
+**workload 计算输入是整数 ns tick；两个后端的 EndToEnd CSV 时间列是 µs；size 是 bytes。** [解析器](../../astra-sim-alibabacloud/astra-sim/workload/Workload.cc#L1284)直接读取 `Tick`，[时钟定义](../../astra-sim-alibabacloud/astra-sim/system/Common.hh#L17)和[报告换算](../../astra-sim-alibabacloud/astra-sim/workload/Layer.cc#L387)决定输出单位。已有 Analytical 单行探针 `1000000 → 1000`；事件后端历史样例输入 [`556000`](../../example/microAllReduce.txt#L3)，输出 `556.000000`。新构建都要通过同一个 **1 ms 纯计算**探针；比较 `fwd compute` 而非要求含调度开销的总时钟严格相等。
 
-**图 1：采集一次，生成一份 workload，两个后端共用；实测单步只用于校验，不参与仿真本身。**
+**旧 ns-3 包不能用于绝对耗时标定。** [发流路径](../../astra-sim-alibabacloud/astra-sim/network_frontend/ns3/entry.h#L129)在查 ns 延迟表或读取 `AS_SEND_LAT` 后又乘 1000，再交给 `Time(...)`；[此版本默认分辨率是 ns](../../ns-3-alibabacloud/simulation/src/core/model/time.cc#L203)。历史 8 卡 smoke 的 16 MiB Ring LL128 是 222.699 ms，仅 `14 × 15.9 ms` 已解释 222.6 ms。执行阶段应删除二次缩放、显式 `NanoSeconds(send_lat)`，重建并归档新 ELF 和依赖。用指定延迟的单笔 TP4 AllReduce 验证发流时间差、rank、协议、bytes 与完成事件；不能用调带宽掩盖时钟错误。
 
-## 3. 采集契约
+真机 `nvidia-smi topo -m` 的四卡两两为 `NV8`。仿真使用 **等效**单机四卡 NVSwitch 拓扑；拓扑名中的 L20Y 不会让 ns-3 自动获得 L20Y 的专属算法参数。归档真实拓扑、NCCL 算法/协议及仿真链路。带宽分两套标定：
 
-采集在现有容器内进行，复用已跑通的启动方式（`runs/q35-step1/train.sh` 的四卡 `torch.distributed.run`），每个 (数据集, S) 组合**单独一次运行**：`train.train_iters=8`，预热后取 5 个稳定步的中位数。不要用带 profiler 的轮次作为性能基线。
+- Analytical 同机 Ring AR：传 `-nv` 的数值按 **GiB/s**（[公式](../../astra-sim-alibabacloud/astra-sim/workload/Layer.cc#L1022)）。用独立四卡 collective 微基准，`busbw_GiBps = 2*(N-1)/N * payload_bytes / seconds / 2^30`。小消息另测：此版本 TP4 对 `1 < bytes < 1 MiB` 使用固定延迟。
+- ns-3 的 `-nvbw` 是**每条拓扑链路的十进制 Gbit/s**。从硬件链路与独立多尺寸微基准约束速率和延迟；端到端 busbw 不是链路线速。预先划分拟合与留出尺寸，覆盖小消息及 8/32/64 MiB；各后端单独锁参，训练 case 的误差只用于验证。
 
-**必须测的 6 个点**：GSM8K×{1K,4K,8K}、Geometry3K×{1K,4K,8K}。每点是“一个 pack = S 个 packed token”，`micro_batch_size=1`；若后续要测 m 个 pack 的流水，仿真侧改 `ga`，无需重复采集。
+## 3. 从真实调用生成计算、通信两本账
 
-采集器需要在现有 `torch.profiler` 基础上加两类范围，**不改 Bridge/Core 源码**，用一个测量 harness 注册 hook：
+不用 AICB 的 `MockedMegatron` 层均值代替实测。保留其 workload 格式；拟在 `tools/qwen35_workload.py` 从以下原始记录生成事件行：
 
-- 每个 decoder position（`G`/`*`/`-`）、每个 ViT 块、merger、MTP、embedding、输出头，用 `torch.autograd.profiler.record_function` 包 forward；
-- 用 `register_full_backward_pre_hook`/`full_backward_hook` 包 backward，并 monkeypatch `TELinear.backward_dw` 单独记 `wg` 区间，则 `ig = 层 backward 总时长 − wg`。
+1. **计算账 `kernels.csv`：**按 `(case, run, step, rank, invocation, phase)` 保存 kernel 标识、stream、起止 ns、归属证据；每个 kernel 只归一次。阶段区分 `fwd/dgrad/wgrad/joint_bwd`、通信、层外工作、未归属。展开模型包装，按 hybrid pattern 与模块实际类型识别 GDN、全注意力、FFN（FFN 也有 `self_attention=IdentityOp`）。kwargs-aware 前向范围按调用编号；反向通过 autograd 对应关系、TE dgrad/wgrad GEMM 范围和 CUDA launch 归属。该 recipe 的 `delay_wgrad_compute=false`，`backward_dw()` 和成对 full backward hooks 都不足以计量真实 wgrad。融合的反向保留为 `joint_bwd`，漏采不以同类中位数填补。
+2. **通信账 `collectives.csv`：**每个 rank 每次逻辑调用一条，记录发起序号、调用实例、阶段、group/ranks、op/reduction、dtype、输入/输出元素数、逻辑 bytes、算法/协议（能观测时）、对应 NCCL kernel 和耗时。以实际调用实参或有 shape 的 trace 为准。AllReduce 取单 rank 归约张量；AllGather/ReduceScatter 要同时记录分片和完整张量，按后端消息约定核对，不能统一乘 TP。四个 rank 是同一次组操作的四个观察值，不是四倍 workload。
+3. **两种时间分开对账：**按步、按 rank 区分 kernel 时长和、GPU 时间区间并集、重叠及完整 wall time；先按步求和再做稳态统计。NCCL 时间不写入计算列。显式追踪 final norm、视觉插入/MRoPE、两次 head/CE、梯度收尾和 optimizer；未能归属的算子保留 ID、数量和时间。无 profiler 基线独立记录 F/B 窗口与完整 step；重叠或主机空档不归入“通信”。
 
-表 1 是 `measure.csv` 的列约定；`layer_id` 必须能在 workload 里按序复原。
+表 1 给出检查 trace 的预期，不是用来合成事件的公式。结构依据见[模型调用链](Qwen3.5-9B-SFT-Transformer层调用链.md)。
 
-| 列 | 含义 | 约束 |
-|---|---|---|
-| `case` | `gsm8k-1k` 等 | 与 manifest、输出目录同名 |
-| `layer_id`, `kind` | position 序号；`gdn`/`attn`/`ffn`/`vit`/`merger`/`mtp`/`embed`/`head` | 一个 pack 内每层一条 |
-| `fwd_us`, `ig_us`, `wg_us` | 该层三个阶段 GPU 时间中位数 | 已扣除 `nccl*` kernel；不扣 profiler 自身开销以外的任何东西 |
-| `ar_fwd_bytes`, `ar_ig_bytes` | 该层 TP 归约每次的逻辑 payload | 由 trace 的输入/输出 shape 算出，**不是实测时长** |
-| `nccl_fwd_us`, `nccl_bwd_us` | 该层 NCCL 实测时长 | 只作校验；不得写进 compute 列 |
+| 调用位置 | 预期核对项（TP4、SP 关） |
+|---|---|
+| 主干 24 GDN、8 全注意力、32 FFN | `out_proj/o_proj/FC2` 行并行前向归约输出；列并行 `in_proj/QKV/FC1` 反向归约 dgrad。标准 BF16 `[S,1,4096]` 每笔为 8/32/64 MiB。行并行分片权重没有相应的 TP wgrad AR；DP=1 不等于 wgrad 计算为零。 |
+| 主任务与 MTP | 按调用区分两次 embedding、两次共享输出模块及对应 CE。embedding 前向归约与输出投影 dgrad 归约不同；查 MTP `eh_proj` 的 AllGather、更宽的 dgrad，以及词表 CE 的 FP32 MAX/SUM。不能把这些归入一次残差 AllReduce。 |
+| Geometry3K 视觉塔 | patch、27 个 ViT 块、merger 及视觉写回；同一块内 attention 与 MLP 各有投影。按实际 patch 数、视觉宽度、合并后的网格逐笔计；GSM8K 无非空视觉前向。 |
 
-**表 1：compute 与 comm 分列，避免把 NCCL 时间既算进计算又算进通信。**
+**表 1：投影类型解释通信发生在哪里，trace 决定发生了几次以及每次的字节数。**
 
-计算规则：`S` 为 pack 的物理 token 数；`H=4096`；BF16 下 TP 归约 payload 为 `S×H×2` 字节，即 **1K/4K/8K 对应 8/32/64 MiB**。表 2 列出 TP=4、DP=1 时的集体通信归属（按 Megatron 的列/行并行语义）。
+## 4. 两个后端共用的回放契约
 
-| 位置 | 前向 | 反向 dgrad（`ig` 列） | 权重梯度（`wg` 列） |
-|---|---|---|---|
-| 列并行 QKV / FC1 / `in_proj` | 无 | TP AllReduce | 无（TP 组内） |
-| 行并行 `o_proj` / `FC2` / `out_proj` | TP AllReduce | 无 | TP 组内 AllReduce |
-| 词表并行 embedding / 输出头 | TP AllReduce | TP AllReduce | 无 |
-| DP 梯度同步 | — | — | **DP=1，无通信** |
-
-**表 2：解析器把前向/`ig` 列里的裸 `ALLREDUCE` 解释为 TP 组；`wg` 列的裸 `ALLREDUCE` 解释为 DP 组。因此 TP 侧的 wgrad 归约必须写在 `ig` 列，不能写进 `wg`，否则在 DP=1 时会被折叠成组号 1 的无效通信。**
-
-每层一行示例（S=8K，注意力层）：
+以下是完整的 1 ms 纯计算探针，也是生成器的格式测试输入：
 
 ```text
-attn_0	-1	<fwd_us>	ALLREDUCE	67108864	<ig_us>	ALLREDUCE	67108864	<wg_us>	NONE	0	100
+HYBRID_TRANSFORMER_FWD_IN_BCKWD model_parallel_NPU_group: 4 ep: 1 pp: 1 vpp: 1 ga: 1 all_gpus: 4 checkpoints: 0 checkpoint_initiates: 0
+1
+probe -1 1000000 NONE 0 0 NONE 0 0 NONE 0 0
 ```
 
-一个 pack 的前向 TP 归约数应为 **24（GDN out_proj）+ 8（o_proj）+ 32（FC2）** 再加 embedding/输出头；此前实测单步看到 33 次 FC2、9 次 QKV、9 次 SDPA（= 32+1、8+1），可据此对账。8K 时 64 次 64 MiB 的归约是主要通信来源，1K 时降到 8 MiB。
+第二行是**回放行数**，不等于模型层数。其后 12 列为 `name depen fwd_ns fwd_op fwd_bytes ig_ns ig_op ig_bytes wg_ns wg_op wg_bytes update_ns`。生成器严格校验 header、12 列、整数范围、`NONE ↔ bytes=0` 和 GPU 数；末列默认 0（通信回调延迟，不是 optimizer 耗时）。统一保存原始 ns；若导入 µs，唯一换算点为 `round(us * 1000)`。
 
-## 4. 生成器
+[调度器](../../astra-sim-alibabacloud/astra-sim/workload/Workload.cc#L793)正序执行 FWD、逆序执行反向，每行每阶段只有一个通信槽；`depen` 不提供任意 DAG。按实测调用顺序拆行，必要时使用仅前向或仅反向的事件行，保持 collective 之间的计算位置。FWD/IG 的裸 collective 表示 TP，WG 的裸归约表示 DP，本实验 WG 通信取 `NONE/0`。以 `rows.csv` 绑定零基行号、槽、原始事件与 bytes。不可分的 `joint_bwd` 只作为一段计算编码一次并标记承载槽，不能解释为已测得的 dgrad；若不能保持通信边界，标记该段不可回放。记录小消息 FWD 被后端抬到 4096 B 等差异，以及串行回放丢失的重叠。
 
-新增 `SimAI/tools/qwen35_workload.py`，输入 `measure.csv` + 模型配置（层数、`full_attention_interval=4`、MTP=1、是否含视觉），输出 workload 文本。核心规则：
+## 5. 如何决定能否扩到六组
 
-1. **顺序**：`embed → [G, MLP]×3 → [attn, MLP] → …（32 个 HF 块，共 64 position）→ final norm/head`；MTP 块紧接 head 之前；Geometry3K 在 `embed` 之前插 27 个 ViT 块 + merger。ViT 的 TP 并行按实测登记，不套用文本层的结论。
-2. **GA/microbatch**：`ga = num_microbatches`，`all_gpus=4`，`model_parallel_NPU_group=4`，`pp:vpp:ep = 1`，`checkpoints: 0`（无重计算）。多 pack 用 header 的 `ga` 表达，而不是把层序列复制 m 份——后者会改变 fwd/bwd 交织。
-3. **缺失层**：某层实测缺失时用同 kind 的中位数填充，并在产物里写 `filled: <n>`；**不允许静默填 1µs**（AICB 的默认行为）。
-4. **DP=1**：所有 `wg` 通信列写 `NONE/0`；如果实测在 4 卡上观察到跨 rank 的全量梯度同步，说明并行配置与记录不符，先查配置而不是改 generator。
+表 2 是执行门槛；真机输入、模型结构、事件序列或时钟不对，不能以“总时间接近”代替通过。
 
-## 5. 两个后端
+| 门 | 放行证据 |
+|---|---|
+| 前置：后端探针 | 两后端纯计算列均为 1000 µs；修正后的 ns-3 单笔 TP4 AR 有正确延迟单位和完整 flow；Analytical 单笔 AR 与同单位公式一致。 |
+| M0 输入与结构 | 两个 1K case 的四个 rank 在模型入口核对 pack 摘要、THD 逻辑/物理边界、监督 mask、网格；用独立满包/尾填充双题样例验证跨题隔离。主干、主/MTP 调用、视觉分支及每笔 collective 都有对应证据。 |
+| M1 计算 | 纯计算 workload 分阶段、按总量对账选定 rank/step 的非 NCCL GPU 账，误差只允许报告舍入；另列 joint、未归属和并发部分。关键调用漏采则失败。 |
+| M2 通信 | 纯通信 workload 按 op/group/次序/bytes 一对一核对；比较逐槽 **total comm** 与真机 collective 耗时。另报 exposed comm；保留独立微基准留出点的误差，禁止用验证集回调参数。 |
+| M3 时长 | 同一份完整 F/B workload 经两后端回放，对照无 profiler 的同 pack 稳态 F/B；另报 optimizer step、层外开销及残差。只有实际覆盖这些阶段，才能称为完整训练步预测。 |
+| M4 跨数据对照 | 同 S 分列视觉工作、各段长度平方和、主干和层外差值。两组 1K 通过上述检查后再扩到 4096/8192；OOM 原样留档，不关闭个别 case 的 MTP。 |
 
-两后端共用同一份 `workload_<case>.txt`，只改运行参数。已核对的 CLI：
+**表 2：M0–M2 证明回放的内容正确，M3–M4 检验模型的解释范围。**
 
-```bash
-# Analytical（计算时间来自我们的实测值，通信时间由带宽模型给出）
-./bin/SimAI_analytical -w workload_gsm8k-8k.txt -g 4 -g_p_s 4 -nv <nvlink_busbw> -nic <nic_busbw> -r gsm8k-8k-
-
-# 事件驱动
-python3 …/gen_Topo_Template.py --ro -g 4 -gps 4 -gt L20Y -bw 400Gbps -nvbw <nvlink_bw>
-./bin/SimAI_simulator -t 4 -w workload_gsm8k-8k.txt -n Rail_Opti_SingleToR_4g_4gps_400Gbps_L20Y -c …/SimAI.conf
-```
-
-**拓扑已实测可生成**：`--ro -g 4 -gps 4` 会产出 `Rail_Opti_SingleToR_4g_4gps_*`，其中 4 个 GPU 挂在 1 个 NV switch 下，TP=4 的集合通信不出机。生成器会同时创建一个用不到的 68 端口交换机骨架；对 TP-only 流量它不参与，不要从拓扑节点数推断“需要 73 台设备”。
-
-`-nv/-nic` 填的是**实测可用的 busbw（GB/s 量级）**，不是拓扑文件里的 `Gbps` 数字。当前容器带宽尚未测，先用占位并在产物里标记 `uncalibrated`；Analytical 的绝对时间只有在校准后才可信，但**相对层贡献**与“是否有通信”已经可判。
-
-## 6. 校验门槛
-
-四道门，前一道不通过不进下一道；每道都留可复核产物。
-
-| 门 | 检查 | 通过标准 |
-|---|---|---|
-| M0 形状 | workload 的层数、每层 `S`、comm 次数与 trace 对账 | 24/8/32（+MTP，+ViT）一致；1K/4K/8K 的 AR 字节数 8/32/64 MiB |
-| M1 计算 | 关掉通信（全 `NONE`）后 Analytical 的总计算时间 vs 实测 GPU kernel 和 | 相对误差报出数值；偏差 >10% 时先查是否漏层或用错 S |
-| M2 通信 | 只保留通信，Analytical/ns-3 的集合通信时间 vs 实测 NCCL 时间 | 给出比值；用于反推 busbw，不直接判“对/错” |
-| M3 端到端 | 完整 workload 的单步 vs 不带 profiler 的实测单步 | 记录差值；DP=1 时 ns-3 的 TP 归约是主要可解释项 |
-| M4 组合 | 同 S 下 GSM8K 与 Geometry3K 的差 | 应能由 ViT + 视觉 token 数解释，而不是整体缩放 |
-
-**表 3：先证“结构对”，再证“时间接近”。** 只有 M0/M1 通过后，M2 的比值才可用来调 busbw；否则是在拟合一个错误的 workload。
-
-## 7. 产物布局
-
-`/opt/train_sim/inputs/simai-qwen35/` 放 manifest（每 case 的 pack 组成、逐题长度、图像网格）与 `measure.csv`；`/opt/train_sim/runs/<run-id>/{measure,analytical,ns3}/` 放 trace、workload、结果 CSV、校验表与版本记录（Bridge/Core/SimAI 提交、容器包清单）。每次实验保留 `case → workload sha256` 映射，M0–M4 的结果表由脚本生成，不手填。
-
-## 8. 已知风险与取舍
-
-- **每层反向拆分依赖 harness**：`ig/wg` 的划分来自 `backward_dw` 计时。若某个 TE 版本把 wgrad 融进 dgrad，两侧都会偏移；用 NCCL 计数与 M1 总和交叉验证。
-- **packing 的注意力收益靠实测获得**：同一 S 下“很多短题”与“一条长题”的注意力开销不同，我们不为它建解析模型，直接测目标 pack；代价是换 manifest 就要重采。
-- **视觉塔在 TP4 下的通信**未单独验证，先按实测登记；Geometry3K 的 8K pack 含约 31 张图，ViT 计算可能成为主导项，这会明显改变“通信占比”的结论。
-- **Analytical 的 busbw 模型**是解析近似，与 ns-3 的逐流事件模型不应期待一致；两者都通过与同一实测基线对照来解释差异，而不是互相校准。
-- 当前 4 卡是同机 L20Y，`-nv` 之外的链路在 TP-only 下不参与；若以后加 DP，需要重新生成拓扑与 workload。
+NAS 布局：`inputs/simai-qwen35/<case>/{manifest.json,pack.pt}` 存冻结输入；`runs/<run-id>/` 下 `gate/`、`calibration/`、`<case>/` 分开存探针、独立标定、训练与仿真。记录 Bridge/Core/SimAI/SimCCL 与镜像版本、补丁、ELF/库、拓扑、配置、输入及 workload 哈希。`comparison.md` 必须能追溯到同一个 pack 和同一份 workload 在两个后端的输出。
