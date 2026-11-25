@@ -69,3 +69,5 @@ probe -1 1000000 NONE 0 0 NONE 0 0 NONE 0 0
 **表 2：M0–M2 证明回放的内容正确，M3–M4 检验模型的解释范围。**
 
 NAS 布局：`inputs/simai-qwen35/<case>/{manifest.json,pack.pt}` 存冻结输入；`runs/<run-id>/` 下 `gate/`、`calibration/`、`<case>/` 分开存探针、独立标定、训练与仿真。记录 Bridge/Core/SimAI/SimCCL 与镜像版本、补丁、ELF/库、拓扑、配置、输入及 workload 哈希。`comparison.md` 必须能追溯到同一个 pack 和同一份 workload 在两个后端的输出。
+
+首轮实测：[NAS 实验报告](../../../runs/q35-cal-20261125T151305Z/comparison.md)（按上面的 NAS 布局挂载后可打开）。时钟与单笔 TP4 AR 探针通过，但独立 32 MiB BF16 AR 的实测为 6.546 ms，Analytical 为 0.934 ms，ns-3 为 0.547 ms。该结果不支持用锁定参数预测训练时长；4K/8K 仅冻结输入，不启动训练。
