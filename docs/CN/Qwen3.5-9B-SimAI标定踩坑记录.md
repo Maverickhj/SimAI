@@ -31,3 +31,11 @@ unset NCCL_DEBUG_SUBSYS NCCL_DEBUG_FILE
 训练代码、数据集和测量完成后的归档仍可放 NAS；应避开的是**计时窗口内的逐笔远端日志写入**。复测保留逐 rank 数据，同时看独立启动的 P50 和 P95，不挑最快的一轮。
 
 证据（按项目 NAS 布局）：[复测报告](../../../runs/ar-diag-20261126T022917Z/results.md) · [逐轮原始统计](../../../runs/ar-diag-20261126T022917Z/logs/runs.csv) · [原生 NCCL 对照方法](../../../runs/ar-diag-20261126T022917Z/native/method.txt)。
+
+## 002 · 不要把受日志干扰、算法不同的两个点合成一个带宽（2026-11-26）
+
+旧校准把 8 MiB（实机 NVLS/SIMPLE）和 64 MiB（实机 Ring/SIMPLE）的 BF16 AllReduce 有效 busbw 取中位数，得到 Analytical `-nv 50.17 GiB/s`；ns-3 用同一批受干扰的实测时间选中了最低候选链路 `850 Gbit/s`。二者都经过拟合，但不能沿用。
+
+**单变量证据。** 对同一份 TP4 workload 的 32 MiB AR，原生单笔基线为 349.462 µs。Analytical 只将 `-nv` 换成干净的 **64 MiB 单笔** busbw 139.8324 GiB/s，预测从 934 降为 335 µs。ns-3 仅将每卡到 NVSwitch 的链路从 850 改为 1275、1700 Gbit/s，预测分别从 547.299 降为 384.957、306.576 µs。反之，保持 850、把发送启动延迟置零，仍需 476.499 µs：六轮 Ring 的启动等待确有贡献，但消除等待也不足以补救带宽过低。
+
+**规避方法。** Analytical 的输入是 collective 有效 busbw（GiB/s）；ns-3 的输入是拓扑链路速率（Gbit/s），还会单独模拟流依赖、启动和传输。两者不能直接换算后互填。按算法/协议分组，用干净的同口径样本拟合；预登记新尺寸验收。32 MiB 已用于诊断，不能再作为独立放行点。未改正式锁参。[单变量回放及元数据](../../../runs/ar-diag-20261126T022917Z/bw-sensitivity/) · [原生各尺寸实测](../../../runs/ar-diag-20261126T022917Z/native/results.txt)。
