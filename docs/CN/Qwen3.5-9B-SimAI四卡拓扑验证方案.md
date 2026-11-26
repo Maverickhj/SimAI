@@ -8,6 +8,10 @@
 - **NCCL 逻辑图。** 单独运行初始化与小规模诊断，将 `NCCL_TOPO_DUMP_FILE`、`INIT,GRAPH,TUNING` 日志先写本地 tmpfs，按进程隔离文件名。记录 NCCL 看到的拓扑、实际通道的 rank 顺序、P2P/SHM/NET 路径、算法和协议。XML 是运行库视图，不充当物理接线图；同机 Socket bootstrap 也不代表数据走 NIC。正式计时关逐笔日志与 profiler。
 - **仿真图。** 解析[实际输入文件](../../../runs/q35-cal-20261125T151305Z/calibration/holdout-ns3/Rail_Opti_SingleToR_4g_4gps_400Gbps_L20Y)，导出 GPU/交换节点、每条边的速率、传播延迟、方向语义及实际路由。对同一 collective 另导出 SimCCL 的 `(src,dst,bytes,channel,依赖)`，不要把逻辑 flow 当作物理 hop。用路由/端口字节计数验证机内数据是否走 GPU→NVSwitch→GPU；若当前输出看不到中间 hop，先加只读观测，不凭文件名推断。产物：`inventory.csv`、`hardware/`、`nccl/`、`sim/` 与差异清单。
 
+![四张可见 L20Y 的主机 NUMA 与 PCIe 亲和关系](L20Y-NUMA-PCIe.png)
+
+图中 PCI 地址与[实测 BDF 清单](../../../runs/ar-diag-20261126T022917Z/environment.txt)一致。P2P 测试应按 UUID/BDF 将每个 rank 绑定到对应 GPU 的本地 CPU 核集，记录实际亲和性；若涉及 GPU0 的配对偏慢，先固定 GPU 对和通信路径、仅切换 CPU 绑定做对照。图描述主机亲和性，不表示 GPU0 到其余 GPU 的数据必须经过跨 NUMA 互联，也不能据此给 ns-3 增加一条跨 NUMA 数据边。
+
 ## 2. 先测共享关系，再测 collective
 
 | 测试 | 实机与 ns-3 的配对方法 | 判别力 |
