@@ -66,8 +66,10 @@ function compile {
     cp -r "$MOCK_SRC"/* "${NS3_APPLICATION}"/SimCCL/mock/
     cd "${NS3_DIR}/simulation"
     CC='gcc' CXX='g++' 
-    ./ns3 configure -d debug --enable-mtp
-    ./ns3 build
+    NS3_BUILD_PROFILE="${NS3_BUILD_PROFILE:-optimized}"
+    BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
+    ./ns3 configure -d "${NS3_BUILD_PROFILE}" --enable-mtp
+    ./ns3 build AstraSimNetwork -j "${BUILD_JOBS}"
 
     cd "${SCRIPT_DIR:?}"
 }
