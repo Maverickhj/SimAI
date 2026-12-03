@@ -22,6 +22,46 @@ using namespace ns3;
 
 
 namespace AstraSim {
+#ifdef ANALYTI
+namespace {
+CommLatencyTable::Group latency_group(MockNccl::GroupType group) {
+  switch (group) {
+    case MockNccl::GroupType::TP: return CommLatencyTable::Group::TP;
+    case MockNccl::GroupType::DP: return CommLatencyTable::Group::DP;
+    case MockNccl::GroupType::EP: return CommLatencyTable::Group::EP;
+    case MockNccl::GroupType::DP_EP: return CommLatencyTable::Group::DP_EP;
+    default: return CommLatencyTable::Group::NONE;
+  }
+}
+
+CommLatencyTable::Op latency_op(ComType op) {
+  switch (op) {
+    case ComType::All_Reduce: return CommLatencyTable::Op::ALLREDUCE;
+    case ComType::All_Gather: return CommLatencyTable::Op::ALLGATHER;
+    case ComType::Reduce_Scatter: return CommLatencyTable::Op::REDUCESCATTER;
+    case ComType::All_to_All: return CommLatencyTable::Op::ALLTOALL;
+    case ComType::All_Reduce_All_to_All: return CommLatencyTable::Op::ALLREDUCEALLTOALL;
+    case ComType::All_Reduce_NVLS: return CommLatencyTable::Op::ALLREDUCENVLS;
+    default: return CommLatencyTable::Op::NONE;
+  }
+}
+
+void log_comm_latency(const std::string& layer, const char* phase, ComType op,
+                      MockNccl::GroupType group, int nranks,
+                      uint64_t bytes, Tick latency) {
+  const char* source = op == ComType::None ? "none" :
+      (1 < bytes && bytes < 1048576) ? "native-small" :
+      bytes >= 1048576 ? "measured-table" : "formula";
+  std::clog << "[comm-latency] layer=" << layer << " phase=" << phase
+            << " source=" << source
+            << " group=" << CommLatencyTable::group_name(latency_group(group))
+            << " nranks=" << nranks
+            << " op=" << CommLatencyTable::op_name(latency_op(op))
+            << " bytes=" << bytes << " latency_ns=" << latency << '\n';
+}
+}  // namespace
+#endif
+
 Layer::Layer(
     std::string id,
     int layer_num,
@@ -585,6 +625,16 @@ LayerData Layer::report(
     total_fwd_comm = compute_time(fwd_pass_comm_type,TP_size,fwd_pass_group_size,fwd_pass_comm_size,fwd_pass_group_type,generator->all_gpus[0],EP_size);
     total_weight_grad_comm = compute_time(weight_grad_comm_type,TP_size,weight_grad_group_size,weight_grad_comm_size,weight_grad_group_type,generator->all_gpus[0],EP_size);
     total_input_grad_comm = compute_time(input_grad_comm_type,TP_size,input_grad_group_size,input_grad_comm_size,input_grad_group_type,generator->all_gpus[0],EP_size);
+#ifdef ANALYTI
+    if (param->comm_latency_table) {
+      log_comm_latency(id, "fwd", fwd_pass_comm_type, fwd_pass_group_type,
+                       fwd_pass_group_size, fwd_pass_comm_size, total_fwd_comm);
+      log_comm_latency(id, "wg", weight_grad_comm_type, weight_grad_group_type,
+                       weight_grad_group_size, weight_grad_comm_size, total_weight_grad_comm);
+      log_comm_latency(id, "ig", input_grad_comm_type, input_grad_group_type,
+                       input_grad_group_size, input_grad_comm_size, total_input_grad_comm);
+    }
+#endif
     total_waiting_for_fwd_comm = total_fwd_comm; //tp forward
     total_waiting_for_ig_comm = total_input_grad_comm;  //tp backward
     total_waiting_for_wg_comm = total_weight_grad_comm;
@@ -974,6 +1024,12 @@ Tick Layer::compute_time(
       if(nranks == 128) comp_time = 320000;
       return comp_time;
     }
+#ifdef ANALYTI
+    if (param->comm_latency_table && data_size >= 1048576) {
+      return param->comm_latency_table->lookup(
+          latency_group(group_type), nranks, latency_op(comtype), data_size);
+    }
+#endif
   if (group_type == MockNccl::GroupType::TP ){
       //TP_comm_inside
       if(tp_size <= gpus_per_server){

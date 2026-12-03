@@ -15,6 +15,9 @@ LICENSE file in the root directory of this source tree.
 #include "RendezvousRecvData.hh"
 #include "RendezvousSendData.hh"
 #include "calbusbw.h"
+#ifdef ANALYTI
+#include "CommLatencyTable.hh"
+#endif
 #include "astra-sim/system/collective/AllToAll.hh"
 #include "astra-sim/system/collective/DoubleBinaryTreeAllReduce.hh"
 #include "astra-sim/system/collective/HalvingDoubling.hh"
@@ -1707,6 +1710,11 @@ void Sys::call_events() {
       pending_events--;
       (std::get<0>(callable))
           ->call(std::get<1>(callable), std::get<2>(callable));
+#ifdef ANALYTI
+    } catch (const CommLatencyTableError&) {
+      // A failed exact lookup invalidates the run, not just this event.
+      throw;
+#endif
     } catch (...) {
       std::cerr << "warning! a callable is removed before call" << std::endl;
     }

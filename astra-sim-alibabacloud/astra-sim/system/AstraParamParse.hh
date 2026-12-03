@@ -30,6 +30,10 @@
 #include <vector>
 #include <cstdint>
 #include "Common.hh"
+#ifdef ANALYTI
+#include <memory>
+#include "CommLatencyTable.hh"
+#endif
 #define BUSBW_PATH ""
 using namespace std;
 
@@ -86,6 +90,10 @@ public:
   int comm_scale;
   ModeType mode;
   NetWorkParam net_work_param;
+#ifdef ANALYTI
+  std::string comm_latency_table_path;
+  std::unique_ptr<const AstraSim::CommLatencyTable> comm_latency_table;
+#endif
 
 
 
@@ -116,6 +124,11 @@ int parse(int argc, char *argv[]) {
             std::cout << "-tp_o, --tp_overlap    tp overlap ratio(Default 0)" << std::endl;
             std::cout << "-pp_o, --pp_overlap    pp overlap ratio(Default 1)" << std::endl;
             std::cout << "-l, --lang               Language of the report (en or ja), default en" << std::endl;
+#ifdef ANALYTI
+            std::cout << "    --comm-latency-table CSV  Analytical only: exact >=1MiB collective latency; native small-message rule unchanged" << std::endl;
+            std::cout << "                             CSV: group,nranks,op,bytes,latency_ns (full logical bytes, positive integer ns)" << std::endl;
+            std::cout << "                             Missing/duplicate/invalid keys fail; default: original bandwidth formula" << std::endl;
+#endif
             return 1;
         } else if (arg == "-w" || arg == "--workload") {
             if (++i < argc) this->workload = argv[i];
@@ -125,6 +138,15 @@ int parse(int argc, char *argv[]) {
             if (++i < argc) this->res = argv[i];
         } else if (arg == "-r_f" || arg == "--result_folder") {
             if (++i < argc) this->res_folder = argv[i];
+#ifdef ANALYTI
+        } else if (arg == "--comm-latency-table") {
+            if (!comm_latency_table_path.empty() || i + 1 >= argc ||
+                argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::cerr << "Error: --comm-latency-table requires one CSV path and may be specified only once" << std::endl;
+                return 1;
+            }
+            comm_latency_table_path = argv[++i];
+#endif
         } else if (arg == "-g_p_s" || arg == "--gpus-per-server") {
             if (++i < argc) this->net_work_param.gpus_per_server = std::stoi(argv[i]);
         } else if (arg == "-nv" || arg == "--nvlink") {

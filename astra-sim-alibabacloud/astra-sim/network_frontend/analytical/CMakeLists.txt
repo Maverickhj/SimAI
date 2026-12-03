@@ -12,6 +12,7 @@ include_directories("${PROJECT_SOURCE_DIR}/../../../")
 
 # 设置可执行文件
 add_executable(SimAI_analytical ${SOURCES} ${HEADERS})
+target_compile_definitions(SimAI_analytical PRIVATE ANALYTI)
 
 # 链接库
 target_link_libraries(SimAI_analytical AstraSim) # 替换为实际需要链接的库名

@@ -65,13 +65,23 @@ struct user_param {
         comm_scale(_comm_scale){};
 };
 
-int main(int argc,char *argv[]) {
+int main(int argc,char *argv[]) try {
   UserParam* param = UserParam::getInstance();
   if (param->parse(argc,argv)) {
     std::cerr << "-h,     --help              Help message" << std::endl;
     return -1;
   }
   param->mode = ModeType::ANALYTICAL;
+  if (!param->comm_latency_table_path.empty()) {
+    param->comm_latency_table.reset(
+        new AstraSim::CommLatencyTable(param->comm_latency_table_path));
+    std::clog << "[comm-latency-mode] source=measured-table path="
+              << param->comm_latency_table_path
+              << " entries=" << param->comm_latency_table->size()
+              << " minimum_bytes=1048576 small_message=native\n";
+  } else {
+    std::clog << "[comm-latency-mode] source=formula small_message=native\n";
+  }
   physical_dims = {param->gpus};
   // AnaInit(argc, argv);
   uint32_t using_num_gpus = 0;
@@ -139,4 +149,8 @@ int main(int argc,char *argv[]) {
 
   std::cout << "SimAI-Analytical finished." << std::endl;
   return 0;
-};
+} catch (const std::exception& error) {
+  std::cerr << "SimAI-Analytical error: " << error.what()
+            << "\nSimulation failed; any partial result files are incomplete.\n";
+  return EXIT_FAILURE;
+}

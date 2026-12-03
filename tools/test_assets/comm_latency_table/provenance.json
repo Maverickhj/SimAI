@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "table": "latency.csv",
+  "table_sha256": "01559cbe946a0ca2f1fa8c9d1d0320687015a8d54bbd0fdf80ae35cd24fc2746",
+  "measured_key_count": 14,
+  "measurement_source": "independent native nccl-tests GPU measurements only",
+  "synthetic_values": false,
+  "interpolation": false,
+  "fitted_parameters": false,
+  "source_archive_id": "analytical-measured-latency-20261203T065403Z",
+  "source_attempt_id": "formal-20261203T0724Z",
+  "source_manifest_sha256": "477132da4a0fb1ade4aabe66c666d0589f3906459a883cdd5faac933654be333",
+  "source_note": "Compact archival provenance, not a live path index. Original measurement logs are not required to run this CPU fixture.",
+  "workload_model": "Qwen3.5-9B TP4 measured key coverage; workload.txt is a minimal CPU simulation, not a training trace",
+  "group": "TP",
+  "nranks": 4,
+  "dtype": "bf16",
+  "dtype_bytes": 2,
+  "bytes_semantics": "full logical tensor; AR input=output bytes, AG full output bytes (per-rank input=bytes/4)",
+  "operations": {
+    "ALLREDUCE": {"reduction": "SUM", "placement": "in_place"},
+    "ALLGATHER": {"reduction": "NONE", "placement": "out_of_place"}
+  },
+  "timing": {
+    "mode": "native_host_submitted_steady_state_non_graph",
+    "k": 50,
+    "cycles_per_launch": 10,
+    "independent_launches_per_key": 5,
+    "warmup_iters": 10,
+    "graph": false,
+    "clock": "host steady_clock before enqueue through CUDA stream completion",
+    "aggregation": "max of four rank per-operation batch times (-a 3), then median within launch, then median of five launch medians",
+    "rounds_to_integer_ns": "microseconds times 1000; nearest integer half-up",
+    "options": {"z": 0, "m": 1, "a": 3, "C": 0, "c": 1}
+  },
+  "nccl_tests": {
+    "version": "v2.17.9",
+    "source_archive_sha256": "b7d92d1108a96fb5b3674e451a7894505ce1437c1debf54653d419250fe9cc40"
+  },
+  "nccl": {
+    "runtime_version": 23004,
+    "runtime_library_sha256": "5fac8575a089a0826b88e19e1f703a06e40fb9953346725f8f260bfd677bc675",
+    "algorithm": "automatic",
+    "protocol": "automatic"
+  },
+  "devices": {
+    "name": "NVIDIA L20Y",
+    "driver": "535.129.03",
+    "selected_indices": [0, 1, 2, 3],
+    "pci_addresses": ["0000:08:00.0", "0000:7e:00.0", "0000:a2:00.0", "0000:c6:00.0"]
+  },
+  "affinity": {
+    "mode": "local_wide",
+    "discovery": "current GPU PCI -> sysfs NUMA node -> allowed primary physical cores",
+    "memory": "MPOL_BIND local GPU NUMA node"
+  },
+  "resource_scope": "GPU0-3 reserved for this measurement; other four GPUs and entire host not exclusive",
+  "correctness": "all native checks passed for both placements, all ranks and all sizes; actual mapped libnccl and PCI identities validated each launch"
+}
