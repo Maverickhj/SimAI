@@ -1,6 +1,6 @@
 # Qwen3.5-9B SFT → SimAI 标定方案：在四卡上回放一个真实训练步
 
-**要验证的不是“能否生成 CSV”，而是：同一个 pack 的同一串计算和 collective，在 Analytical、ns-3 与真机之间能对上多少时间。** 先验证两个后端的时钟与单笔通信，再做 GSM8K、Geometry3K 各一个 1K 金丝雀，通过后才扩到 4K/8K。实现顺序见 NAS 工作区根目录 `SIMAI_MEGATRON_BRIDGE_标定_执行计划.md`。本文中的已有证据来自 [512-token CORD-v2 实测](Qwen3.5-9B-SFT-profiler实测.md)和模拟器探针；它们不是六个 packed case 的结果。
+**要验证的不是“能否生成 CSV”，而是：同一个 pack 的同一串计算和 collective，在 Analytical、ns-3 与真机之间能对上多少时间。** 先验证两个后端的时钟与单笔通信，再做 GSM8K、Geometry3K 各一个 1K 金丝雀，通过后才扩到 4K/8K。实现顺序见 `docs/archive/SIMAI_MEGATRON_BRIDGE_标定_执行计划.md`。本文中的已有证据来自 [512-token CORD-v2 实测](Qwen3.5-9B-SFT-profiler实测.md)和模拟器探针；它们不是六个 packed case 的结果。
 
 ## 1. 固定实验对象
 
